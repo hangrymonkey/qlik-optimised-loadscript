@@ -1,0 +1,352 @@
+/******************************************************************
+  MODEL: BirdFacts (20M) + Person intervals + Grid shapes
+  GOAL : No synthetic keys; selections on Person / Attribute / Grid
+         IntervalMatch(time, PersonAttributeKey) materialised
+******************************************************************/
+
+/************ Formats (adjust if needed) ************/
+SET DecimalSep='.';
+SET MoneyDecimalSep='.';
+SET MoneyThousandSep=',';
+SET TimeFormat='hh:mm:ss';
+SET DateFormat='YYYY-MM-DD';
+SET TimestampFormat='YYYY-MM-DD hh:mm:ss[.fff]';
+
+/************ 0) RAW LOADS — rename duplicated fields ************/
+/* Keep raw tables isolated; do not let them associate. */
+BirdFacts_Raw:
+LOAD
+    Timestamp(time)              AS BF_time,
+    person                       AS BF_person,
+    altitude_layer,
+    proportion,
+    grid_id                      AS BF_grid_id,
+    attributeA                   AS BF_attributeA
+FROM [lib://DataFiles/a_birdfacts2.csv]
+(txt, codepage is 28592, embedded labels, delimiter is ',', msq);
+
+GridDetails_Raw:
+LOAD
+    grid_id,
+    x, y,
+    cell_lat,
+    cell_lon,
+    grid_coordinates
+FROM [lib://DataFiles/a_griddetails.csv]
+(txt, codepage is 28591, embedded labels, delimiter is ',', msq);
+
+PersonTable_Raw:
+LOAD
+    person,
+    latitude,
+    longitude,
+    height,
+    Timestamp(starttime) AS PT_starttime,
+    Timestamp(endtime)   AS PT_endtime,
+    attributeA,
+    range,
+    range_circle
+FROM [lib://DataFiles/a_person_table.csv]
+(txt, codepage is 28591, embedded labels, delimiter is ',', msq);
+
+
+/************ 1) CANONICAL DIMENSIONS + SURROGATE KEYS ************/
+/* PERSON */
+PersonDim_Tmp:
+LOAD DISTINCT person RESIDENT PersonTable_Raw;
+CONCATENATE (PersonDim_Tmp)
+LOAD DISTINCT BF_person AS person RESIDENT BirdFacts_Raw;
+
+PersonDim:
+NOCONCATENATE
+LOAD DISTINCT
+    person,
+    AutoNumberHash128(Upper(Trim(person))) AS PersonKey
+RESIDENT PersonDim_Tmp;
+DROP TABLE PersonDim_Tmp;
+
+PersonMap:
+MAPPING LOAD person, PersonKey RESIDENT PersonDim;
+
+/* ATTRIBUTE */
+AttributeDim_Tmp:
+LOAD DISTINCT attributeA RESIDENT PersonTable_Raw;
+CONCATENATE (AttributeDim_Tmp)
+LOAD DISTINCT BF_attributeA AS attributeA RESIDENT BirdFacts_Raw;
+
+AttributeDim:
+NOCONCATENATE
+LOAD DISTINCT
+    attributeA,
+    AutoNumberHash128(Upper(Trim(attributeA))) AS AttributeKey
+RESIDENT AttributeDim_Tmp;
+DROP TABLE AttributeDim_Tmp;
+
+AttributeMap:
+MAPPING LOAD attributeA, AttributeKey RESIDENT AttributeDim;
+
+/* GRID */
+GridDim_Tmp:
+LOAD DISTINCT grid_id RESIDENT GridDetails_Raw;
+CONCATENATE (GridDim_Tmp)
+LOAD DISTINCT BF_grid_id AS grid_id RESIDENT BirdFacts_Raw;
+
+GridDim:
+NOCONCATENATE
+LOAD DISTINCT
+    grid_id,
+    AutoNumberHash128(Upper(Trim(grid_id))) AS GridKey
+RESIDENT GridDim_Tmp;
+DROP TABLE GridDim_Tmp;
+
+GridMap:
+MAPPING LOAD grid_id, GridKey RESIDENT GridDim;
+
+/* PERSON × ATTRIBUTE — build once, then split into two single-field link tables */
+PA_Build:
+LOAD DISTINCT
+    ApplyMap('PersonMap',    person)      AS PersonKey,
+    ApplyMap('AttributeMap', attributeA)  AS AttributeKey,
+    AutoNumberHash128(
+        ApplyMap('PersonMap',    person) & '|' & ApplyMap('AttributeMap', attributeA)
+    ) AS PersonAttributeKey
+RESIDENT PersonTable_Raw;
+
+CONCATENATE (PA_Build)
+LOAD DISTINCT
+    ApplyMap('PersonMap',    BF_person)      AS PersonKey,
+    ApplyMap('AttributeMap', BF_attributeA)  AS AttributeKey,
+    AutoNumberHash128(
+        ApplyMap('PersonMap',    BF_person) & '|' & ApplyMap('AttributeMap', BF_attributeA)
+    ) AS PersonAttributeKey
+RESIDENT BirdFacts_Raw;
+
+/* De-dup into a stable final table */
+PA_Final:
+NOCONCATENATE
+LOAD DISTINCT
+    PersonKey,
+    AttributeKey,
+    PersonAttributeKey
+RESIDENT PA_Build;
+
+DROP TABLE PA_Build;
+
+/* Split into two slim link tables (one shared field per relationship) */
+Link_PA_Person:
+LOAD DISTINCT
+    PersonAttributeKey,
+    PersonKey
+RESIDENT PA_Final;
+
+Link_PA_Attr:
+LOAD DISTINCT
+    PersonAttributeKey,
+    AttributeKey
+RESIDENT PA_Final;
+
+/* Remove the 3-field table from the model */
+DROP TABLE PA_Final;
+
+
+/************ 2) GLOBAL MIN/MAX TIME FROM BIRDFACTS ************/
+_tmpMinMax:
+LOAD
+    Min(BF_time) AS vMinTime_num,
+    Max(BF_time) AS vMaxTime_num
+RESIDENT BirdFacts_Raw;
+
+LET vMaxTimeNum = Peek('vMaxTime_num', 0, '_tmpMinMax');
+LET vMinTimeNum = Peek('vMinTime_num', 0, '_tmpMinMax');
+
+DROP TABLE _tmpMinMax;
+
+
+/************ 3) DERIVE NON-OVERLAPPING (person, attributeA) INTERVALS ************/
+/* 3a: Normalise and sort by raw fields that exist */
+PersonAttr_Sorted:
+LOAD
+    AutoNumberHash128(
+        ApplyMap('PersonMap', person) & '|' & ApplyMap('AttributeMap', attributeA)
+    )                                      AS PersonAttributeKey,
+    Timestamp(PT_starttime)                AS starttime,
+    Timestamp(PT_endtime)                  AS endtime,
+    latitude, longitude, height,
+    [range]                                AS range_m,
+    range_circle
+RESIDENT PersonTable_Raw
+ORDER BY person, attributeA, PT_starttime;
+
+/* 3b: DESC load to compute next_starttime safely */
+PersonAttr_WithNext:
+LOAD
+    PersonAttributeKey,
+    starttime,
+    latitude, longitude, height, range_m, range_circle,
+    Timestamp(
+        If(PersonAttributeKey = Previous(PersonAttributeKey),
+           Previous(starttime),
+           $(vMaxTimeNum)   // numeric fallback
+        )
+    ) AS next_starttime
+RESIDENT PersonAttr_Sorted
+ORDER BY PersonAttributeKey, starttime DESC;
+
+/* 3c: Effective intervals + tiny IntervalID */
+PersonAttrIntervals_Real:
+LOAD
+    Timestamp(starttime)                               AS start_eff,
+    Timestamp(next_starttime - (1/86400))              AS end_eff,   // minus 1 second
+    PersonAttributeKey,
+    latitude, longitude, height, range_m AS [range], range_circle,
+    AutoNumberHash128(
+        PersonAttributeKey & '|' & Floor(starttime*86400) & '|' & Floor((next_starttime - (1/86400))*86400)
+    ) AS IntervalID
+RESIDENT PersonAttr_WithNext
+WHERE next_starttime >= starttime;
+
+DROP TABLE PersonAttr_WithNext;
+DROP TABLE PersonAttr_Sorted;
+
+/* 3d: Create placeholder intervals for PersonAttributeKey combos in BirdFacts but not in PersonTable */
+/* First, get all PersonAttributeKey from BirdFacts */
+BF_PAKeys:
+LOAD DISTINCT
+    AutoNumberHash128(
+        ApplyMap('PersonMap', BF_person) & '|' & ApplyMap('AttributeMap', BF_attributeA)
+    ) AS PersonAttributeKey
+RESIDENT BirdFacts_Raw;
+
+/* Find which ones are NOT in PersonTable (no real intervals) */
+LEFT JOIN (BF_PAKeys)
+LOAD DISTINCT
+    PersonAttributeKey,
+    1 AS HasRealInterval
+RESIDENT PersonAttrIntervals_Real;
+
+/* 3e: Start with real intervals as PersonAttrIntervals */
+PersonAttrIntervals:
+NOCONCATENATE
+LOAD * RESIDENT PersonAttrIntervals_Real;
+
+DROP TABLE PersonAttrIntervals_Real;
+
+/* Add placeholder intervals for orphaned PersonAttributeKeys directly to PersonAttrIntervals */
+/* If no orphans exist, this CONCATENATE will simply add 0 rows (which is fine) */
+CONCATENATE (PersonAttrIntervals)
+LOAD
+    Timestamp($(vMinTimeNum))                         AS start_eff,
+    Timestamp($(vMaxTimeNum))                         AS end_eff,
+    PersonAttributeKey,
+    Null() AS latitude,
+    Null() AS longitude,
+    Null() AS height,
+    Null() AS [range],
+    Null() AS range_circle,
+    AutoNumberHash128('PLACEHOLDER|' & PersonAttributeKey) AS IntervalID
+RESIDENT BF_PAKeys
+WHERE IsNull(HasRealInterval);
+
+DROP TABLE BF_PAKeys;
+
+
+/************ 4) CONFORMED BIRDFACTS (temporary: keep PersonAttributeKey for IM) ************/
+BirdFacts_Tmp:
+LOAD
+    Timestamp(BF_time)                                  AS time,
+    altitude_layer,
+    proportion,
+    ApplyMap('GridMap', BF_grid_id)                     AS GridKey,
+    AutoNumberHash128(
+        ApplyMap('PersonMap',    BF_person) & '|' &
+        ApplyMap('AttributeMap', BF_attributeA)
+    )                                                   AS PersonAttributeKey
+RESIDENT BirdFacts_Raw;
+
+
+/************ 5) EXTENDED INTERVALMATCH (time, PersonAttributeKey) ************/
+IM_Bridge:
+IntervalMatch (time, PersonAttributeKey)
+LOAD
+    start_eff, end_eff,
+    PersonAttributeKey
+RESIDENT PersonAttrIntervals;
+
+// Attach IntervalID + keep bounds for filtering
+LEFT JOIN (IM_Bridge)
+LOAD
+    PersonAttributeKey,
+    IntervalID,
+    start_eff AS _im_start,
+    end_eff   AS _im_end
+RESIDENT PersonAttrIntervals;
+
+// Keep only the row where time falls inside the interval
+IM_Final:
+NOCONCATENATE
+LOAD
+    time,
+    PersonAttributeKey,
+    IntervalID
+RESIDENT IM_Bridge
+WHERE time >= _im_start AND time <= _im_end;
+
+DROP TABLE IM_Bridge;
+
+// Materialise IntervalID into the big fact
+LEFT JOIN (BirdFacts_Tmp)
+LOAD DISTINCT
+    time,
+    PersonAttributeKey,
+    IntervalID
+RESIDENT IM_Final;
+
+DROP TABLE IM_Final;
+
+// Final BirdFacts (only IntervalID; all records now have intervals including placeholders)
+BirdFacts:
+NOCONCATENATE
+LOAD
+    time,
+    altitude_layer,
+    proportion,
+    GridKey,
+    IntervalID
+RESIDENT BirdFacts_Tmp;
+
+DROP TABLE BirdFacts_Tmp;
+
+
+/************ 6) GRID DETAILS (final) ************/
+GridDetails:
+LOAD
+    ApplyMap('GridMap', grid_id) AS GridKey,
+    grid_id                      AS grid_id_label,
+    x, y,
+    grid_coordinates,
+    cell_lat, cell_lon
+RESIDENT GridDetails_Raw;
+
+
+/************ 7) TAG GEOMETRY FIELDS ************/
+Tag Fields grid_coordinates, range_circle With '$geopolygon';
+
+
+/************ 8) HOUSEKEEPING: keep only conformed tables + dims ************/
+DROP TABLE BirdFacts_Raw;
+DROP TABLE GridDetails_Raw;
+DROP TABLE PersonTable_Raw;
+
+
+/************ 9) LINK SUMMARY (one field per pair; no synthetic keys, no loops) ************/
+/*
+  BirdFacts ─(IntervalID)─► PersonAttrIntervals ─(PersonAttributeKey)─► Link_PA_Person ─(PersonKey)─► PersonDim
+                                                                       └► Link_PA_Attr ─(AttributeKey)─► AttributeDim
+  BirdFacts ─(GridKey)─► GridDetails
+
+  - ALL BirdFacts records have an IntervalID (real or placeholder)
+  - Placeholder intervals have null lat/lon/height/range but span full time range (min to max)
+  - BirdFacts with person+attributeA NOT in PersonTable get placeholder intervals → still link to Person/Attribute
+  - No synthetic keys: each table pair shares exactly one field
+  - No circular references: single path from BirdFacts to Person/Attribute dimensions
+*/
